@@ -21,6 +21,9 @@ const MAX_POSTS = 4;
 const POST_PATH = /^\/([A-Za-z0-9_]{1,15})\/status\/([0-9]{1,25})$/;
 const POST_HOSTS = new Set(["x.com", "twitter.com", "www.x.com", "www.twitter.com"]);
 
+/** Posts from make.fun's own account never count; it is the account you answer, not yours. */
+const RESERVED_HANDLE = "makefunai";
+
 type PostAddress = {
   /** the address exactly as it will be handed in */
   address: string;
@@ -28,19 +31,21 @@ type PostAddress = {
   id: string;
 };
 
+/** What validatePosts reports: the addresses that passed, and every problem it found. */
+type Validation = {
+  posts: PostAddress[];
+  errors: string[];
+};
+
 /** A refusal we raise on purpose: bad input, not a broken machine. */
 class InvalidPosts extends Error {}
 
-function invalid(message: string): never {
-  throw new InvalidPosts(message);
-}
-
-/** Validate one entry of "posts" and return it unchanged. */
-function readAddress(value: unknown, index: number): PostAddress {
+/** Validate one entry of "posts"; return the address, or one reason it is refused. */
+function readAddress(value: unknown, index: number): PostAddress | string {
   const where = `posts[${index}]`;
 
   if (typeof value !== "string") {
-    invalid(`${where} must be a string, got ${JSON.stringify(value)}`);
+    return `${where} must be a string, got ${JSON.stringify(value)}`;
   }
   const raw: string = value;
 
@@ -48,61 +53,94 @@ function readAddress(value: unknown, index: number): PostAddress {
   try {
     url = new URL(raw);
   } catch {
-    return invalid(`${where} is not a URL: ${JSON.stringify(raw)}`);
+    return `${where} is not a URL: ${JSON.stringify(raw)}`;
   }
 
   if (url.protocol !== "https:") {
-    invalid(`${where} must use https: ${raw}`);
+    return `${where} must use https: ${raw}`;
   }
   if (!POST_HOSTS.has(url.hostname.toLowerCase())) {
-    invalid(`${where} must point at x.com or twitter.com: ${raw}`);
+    return `${where} must point at x.com or twitter.com: ${raw}`;
   }
   if (url.port !== "" || url.username !== "" || url.password !== "") {
-    invalid(`${where} must carry no port or credentials: ${raw}`);
+    return `${where} must carry no port or credentials: ${raw}`;
   }
   if (url.search !== "" || url.hash !== "") {
-    invalid(`${where} must carry no ?query or #fragment, id digits only: ${raw}`);
+    return `${where} must carry no ?query or #fragment, id digits only: ${raw}`;
   }
 
   const match = POST_PATH.exec(url.pathname);
   if (match === null) {
-    invalid(`${where} must look like https://x.com/<handle>/status/<id>: ${raw}`);
+    return `${where} must look like https://x.com/<handle>/status/<id>: ${raw}`;
+  }
+
+  if (match[1].toLowerCase() === RESERVED_HANDLE) {
+    return (
+      `${where} points at @${RESERVED_HANDLE}, make.fun's own account; ` +
+      `it never counts, use a post of your own: ${raw}`
+    );
   }
 
   return { address: raw, id: match[2] };
 }
 
-/** Parse the file text and return the validated addresses. */
-function readPosts(text: string, sourcePath: string): PostAddress[] {
+/**
+ * Check the file text and report every problem at once.
+ * Pure: no I/O, no throwing, so the same text always yields the same verdict.
+ */
+function validatePosts(text: string, sourcePath: string): Validation {
+  const errors: string[] = [];
+  const posts: PostAddress[] = [];
+
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch (err) {
-    return invalid(`${sourcePath} is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+    const reason = err instanceof Error ? err.message : String(err);
+    return { posts, errors: [`${sourcePath} is not valid JSON: ${reason}`] };
   }
 
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    invalid(`${sourcePath} must hold a JSON object like {"posts": ["https://x.com/<handle>/status/<id>"]}`);
+    return {
+      posts,
+      errors: [
+        `${sourcePath} must hold a JSON object like {"posts": ["https://x.com/<handle>/status/<id>"]}`,
+      ],
+    };
   }
 
-  const posts: unknown = (parsed as { posts?: unknown }).posts;
-  if (!Array.isArray(posts)) {
-    invalid(`"posts" must be an array of X post addresses, got ${posts === undefined ? "nothing" : typeof posts}`);
+  const entries: unknown = (parsed as { posts?: unknown }).posts;
+  if (!Array.isArray(entries)) {
+    const got = entries === undefined ? "nothing" : typeof entries;
+    return { posts, errors: [`"posts" must be an array of X post addresses, got ${got}`] };
   }
-  if (posts.length < MIN_POSTS || posts.length > MAX_POSTS) {
-    invalid(`"posts" must hold ${MIN_POSTS} to ${MAX_POSTS} addresses, found ${posts.length}`);
+  if (entries.length < MIN_POSTS || entries.length > MAX_POSTS) {
+    return {
+      posts,
+      errors: [`"posts" must hold ${MIN_POSTS} to ${MAX_POSTS} addresses, found ${entries.length}`],
+    };
   }
 
-  const addresses = posts.map(readAddress);
-  const seen = new Set<string>();
-  for (const post of addresses) {
-    if (seen.has(post.id)) {
-      invalid(`"posts" names the same post twice (status ${post.id}); one post of yours per make.fun post`);
+  const seen = new Map<string, number>();
+  entries.forEach((value, index) => {
+    const result = readAddress(value, index);
+    if (typeof result === "string") {
+      errors.push(result);
+      return;
     }
-    seen.add(post.id);
-  }
+    const earlier = seen.get(result.id);
+    if (earlier !== undefined) {
+      errors.push(
+        `posts[${index}] repeats the post named by posts[${earlier}] (status ${result.id}); ` +
+          `name one post of yours per make.fun post`,
+      );
+      return;
+    }
+    seen.set(result.id, index);
+    posts.push(result);
+  });
 
-  return addresses;
+  return { posts, errors };
 }
 
 async function main(): Promise<void> {
@@ -116,16 +154,21 @@ async function main(): Promise<void> {
   try {
     text = await readFile(sourcePath, "utf8");
   } catch (err) {
-    return invalid(`cannot read ${sourcePath}: ${err instanceof Error ? err.message : String(err)}`);
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new InvalidPosts(`cannot read ${sourcePath}: ${reason}`);
   }
 
-  const posts = readPosts(text, sourcePath);
+  const { posts, errors } = validatePosts(text, sourcePath);
+  if (errors.length > 0) {
+    throw new InvalidPosts(errors.join("\n"));
+  }
 
   try {
     await mkdir(outputDir, { recursive: true });
     await copyFile(sourcePath, destinationPath);
   } catch (err) {
-    return invalid(`cannot write ${destinationPath}: ${err instanceof Error ? err.message : String(err)}`);
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new InvalidPosts(`cannot write ${destinationPath}: ${reason}`);
   }
 
   const count = posts.length;
@@ -135,6 +178,8 @@ async function main(): Promise<void> {
 main().catch((err: unknown) => {
   const detail = err instanceof Error ? err.message : String(err);
   const label = err instanceof InvalidPosts ? `invalid ${POSTS_FILENAME}` : "failed";
-  process.stderr.write(`make.fun boost-posts: ${label}: ${detail}\n`);
+  for (const line of detail.split("\n")) {
+    process.stderr.write(`make.fun boost-posts: ${label}: ${line}\n`);
+  }
   process.exitCode = 1;
 });
